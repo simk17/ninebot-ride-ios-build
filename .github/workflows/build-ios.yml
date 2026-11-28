@@ -1,0 +1,92 @@
+name: Build encrypted iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  ARCHIVE: encrypted/source.7z
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout release-only build repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install xcodegen sevenzip
+
+      - name: Extract encrypted source
+        env:
+          BUILD_PASSWORD: ${{ secrets.BUILD_PASSWORD }}
+        run: |
+          test -n "$BUILD_PASSWORD"
+          mkdir -p private-source
+          7zz x -y -p"$BUILD_PASSWORD" "$ARCHIVE" -oprivate-source
+          test -f private-source/project.yml
+          test -f private-source/Sources/NinebotCrypto.swift
+
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_16.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          else
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          fi
+
+      - name: Generate Xcode project
+        working-directory: private-source
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        working-directory: private-source
+        run: |
+          xcodebuild \
+            -project NinebotRide.xcodeproj \
+            -scheme NinebotRide \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            clean build
+
+      - name: Package and encrypt IPA
+        env:
+          BUILD_PASSWORD: ${{ secrets.BUILD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP=$(find "$HOME/Library/Developer/Xcode/DerivedData" -path '*/Build/Products/Release-iphoneos/NinebotRide.app' -type d -print -quit)
+          test -n "$APP"
+          rm -rf Payload release
+          mkdir -p Payload release
+          cp -R "$APP" Payload/NinebotRide.app
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload release/NinebotRide-unsigned.ipa.zip
+          7zz a -t7z -mx=9 -mhe=on -p"$BUILD_PASSWORD" release/NinebotRide-unsigned.ipa.7z release/NinebotRide-unsigned.ipa.zip
+          rm -f release/NinebotRide-unsigned.ipa.zip
+          test -s release/NinebotRide-unsigned.ipa.7z
+
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NinebotRide-encrypted-ipa
+          path: release/NinebotRide-unsigned.ipa.7z
+          if-no-files-found: error
+
+      - name: Attach encrypted IPA to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/NinebotRide-unsigned.ipa.7z
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            IPA 已使用强密码加密，密码不会发布在仓库或 Release 中。
+            这是未签名 IPA，下载后需使用个人 Apple 签名工具签名安装。
+            解压密码通过私下渠道提供，请勿将密码提交到 GitHub。
